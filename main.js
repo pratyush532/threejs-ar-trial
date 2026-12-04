@@ -7,6 +7,11 @@ import { USDZExporter } from 'three/addons/exporters/USDZExporter.js';
 // AR shows things at real-world size: 1 unit = 1 metre.
 const MODEL_URL = null;
 
+// Gap to leave between the model and a wall, in metres
+const WALL_GAP = 0.01;
+// How many AR frames to keep looking for nearby walls after placing
+const WALL_CHECK_FRAMES = 30;
+
 // ---------------------------------------------------------------------------
 // Normal 3D viewer
 // ---------------------------------------------------------------------------
@@ -34,20 +39,34 @@ controls.enableDamping = true;
 controls.target.set(0, 0.15, 0);
 
 // Everything that should appear in AR goes inside this group.
-// Its origin should be at the bottom of the model, so it sits on the floor.
+// Its origin is the centre of the model's base, so it sits on the floor.
 const model = new THREE.Group();
 scene.add(model);
 
+// Width (x), height (y) and depth (z) of the model, used to keep it out of walls
+const modelSize = new THREE.Vector3();
+
+function addToModel(object) {
+  // Move the object so its base is centred on the group's origin
+  const box = new THREE.Box3().setFromObject(object);
+  const center = box.getCenter(new THREE.Vector3());
+  object.position.x -= center.x;
+  object.position.y -= box.min.y;
+  object.position.z -= center.z;
+
+  model.add(object);
+  box.getSize(modelSize);
+}
+
 const modelReady = new Promise((resolve, reject) => {
   if (MODEL_URL) {
-    new GLTFLoader().load(MODEL_URL, (gltf) => { model.add(gltf.scene); resolve(); }, undefined, reject);
+    new GLTFLoader().load(MODEL_URL, (gltf) => { addToModel(gltf.scene); resolve(); }, undefined, reject);
   } else {
     const cube = new THREE.Mesh(
       new THREE.BoxGeometry(0.3, 0.3, 0.3), // 30 cm cube
       new THREE.MeshStandardMaterial({ color: 0x44aa88 })
     );
-    cube.position.y = 0.15;
-    model.add(cube);
+    addToModel(cube);
     resolve();
   }
 });
@@ -158,13 +177,17 @@ function placeModel() {
   // Turn the model to face the user
   const camPos = new THREE.Vector3().setFromMatrixPosition(renderer.xr.getCamera().matrixWorld);
   model.rotation.set(0, Math.atan2(camPos.x - model.position.x, camPos.z - model.position.z), 0);
+  model.updateMatrixWorld();
 
   model.visible = true;
   placed = true;
   setHint('Tap another spot to move it');
+
+  keepAwayFromWalls();
 }
 
 function onSessionEnd() {
+  cancelWallCheck();
   hitTestSource?.cancel();
   hitTestSource = null;
   reticle.visible = false;
@@ -191,13 +214,109 @@ function setHint(text) {
   if (hint.textContent !== text) hint.textContent = text;
 }
 
+// The surface normal of a hit is the Y axis of its pose (matrix elements 4–6).
+// Floors and tables point up; walls are roughly sideways.
+function isFloorHit(pose) {
+  return pose.transform.matrix[5] > 0.9;  // within about 25° of level
+}
+function isWallHit(pose) {
+  return Math.abs(pose.transform.matrix[5]) < 0.3;
+}
+
+// ----- Keep the model out of walls (Android) --------------------------------
+// After placing, cast 4 horizontal rays from the model's middle towards its
+// left, right, front and back. If a ray hits a wall closer than the model's
+// edge, push the model back so its side stops at the wall.
+let wallCheck = null;
+
+async function keepAwayFromWalls() {
+  cancelWallCheck();
+
+  const session = renderer.xr.getSession();
+  const refSpace = renderer.xr.getReferenceSpace();
+  if (!session || typeof XRRay === 'undefined') return;
+
+  const check = { base: model.position.clone(), rays: [], sources: null, frames: 0 };
+  wallCheck = check;
+
+  // Rays start at half the model's height (between 10 and 50 cm above the floor)
+  const height = THREE.MathUtils.clamp(modelSize.y / 2, 0.1, 0.5);
+  check.origin = check.base.clone().add(new THREE.Vector3(0, height, 0));
+
+  const halfWidth = modelSize.x / 2;
+  const halfDepth = modelSize.z / 2;
+  check.rays = [
+    { dir: new THREE.Vector3(1, 0, 0), extent: halfWidth },
+    { dir: new THREE.Vector3(-1, 0, 0), extent: halfWidth },
+    { dir: new THREE.Vector3(0, 0, 1), extent: halfDepth },
+    { dir: new THREE.Vector3(0, 0, -1), extent: halfDepth },
+  ].map((ray) => ({ ...ray, dir: ray.dir.applyQuaternion(model.quaternion), push: 0 }));
+
+  try {
+    const { x, y, z } = check.origin;
+    const sources = await Promise.all(check.rays.map(({ dir }) =>
+      session.requestHitTestSource({
+        space: refSpace,
+        offsetRay: new XRRay({ x, y, z, w: 1 }, { x: dir.x, y: dir.y, z: dir.z, w: 0 }),
+      })
+    ));
+
+    // The user may have tapped again while we were waiting
+    if (wallCheck !== check) {
+      sources.forEach((source) => source.cancel());
+      return;
+    }
+    check.sources = sources;
+  } catch (err) {
+    console.warn('Wall check is not available on this device:', err);
+    if (wallCheck === check) wallCheck = null;
+  }
+}
+
+function updateWallCheck(frame) {
+  const check = wallCheck;
+  const refSpace = renderer.xr.getReferenceSpace();
+
+  check.rays.forEach((ray, i) => {
+    for (const hit of frame.getHitTestResults(check.sources[i])) {
+      const pose = hit.getPose(refSpace);
+      if (!pose || !isWallHit(pose)) continue;
+
+      // Distance from the model's centre to the wall along this ray
+      const p = pose.transform.position;
+      const distance = (p.x - check.origin.x) * ray.dir.x + (p.z - check.origin.z) * ray.dir.z;
+
+      // How far the model's side would stick into the wall
+      ray.push = Math.max(ray.push, ray.extent + WALL_GAP - distance);
+      break; // the nearest wall is enough
+    }
+  });
+
+  // Move the model back from every wall it touches
+  model.position.copy(check.base);
+  check.rays.forEach((ray) => {
+    if (ray.push > 0) model.position.addScaledVector(ray.dir, -ray.push);
+  });
+
+  if (++check.frames >= WALL_CHECK_FRAMES) cancelWallCheck();
+}
+
+function cancelWallCheck() {
+  wallCheck?.sources?.forEach((source) => source.cancel());
+  wallCheck = null;
+}
+
 // ----- AR Quick Look (iOS) -------------------------------------------------
 let usdzUrl = null;
 
 async function prepareQuickLook() {
   await modelReady;
-  // Convert the three.js model to .usdz in the browser
-  const usdz = await new USDZExporter().parseAsync(model);
+  // Convert the three.js model to .usdz in the browser.
+  // Quick Look places it on the floor; it cannot be told to stop at walls.
+  const usdz = await new USDZExporter().parseAsync(model, {
+    quickLookCompatible: true,
+    ar: { anchoring: { type: 'plane' }, planeAnchoring: { alignment: 'horizontal' } },
+  });
   usdzUrl = URL.createObjectURL(new Blob([usdz], { type: 'model/vnd.usdz+zip' }));
 }
 
@@ -215,19 +334,26 @@ function openQuickLook() {
 // ---------------------------------------------------------------------------
 renderer.setAnimationLoop((time, frame) => {
   if (frame && hitTestSource) {
-    // AR: find where the centre of the screen hits a real surface
+    // AR: find where the centre of the screen hits the floor or a table.
+    // Only the nearest surface counts, so pointing at a wall hides the ring
+    // (instead of showing it on the floor behind the wall).
+    const refSpace = renderer.xr.getReferenceSpace();
     const hits = frame.getHitTestResults(hitTestSource);
-    if (hits.length > 0) {
-      const pose = hits[0].getPose(renderer.xr.getReferenceSpace());
-      reticle.matrix.fromArray(pose.transform.matrix);
+    const nearest = hits.length > 0 ? hits[0].getPose(refSpace) : null;
+    const floorPose = nearest && isFloorHit(nearest) ? nearest : null;
+
+    if (floorPose) {
+      reticle.matrix.fromArray(floorPose.transform.matrix);
       reticle.visible = true;
       if (!placed) setHint('Tap to place the model');
     } else {
       reticle.visible = false;
+      if (!placed) setHint('Point at the floor or a table…');
     }
+
+    if (wallCheck?.sources) updateWallCheck(frame);
   } else {
     controls.update();
   }
   renderer.render(scene, camera);
 });
-                                                  
